@@ -1,5 +1,22 @@
 #include "pch.h"
 #include "../Core/PathTracer.h"
+#include "CGLib/Volume/Core/MediumScene.h"
+
+TEST(PathTracer, MediumAbsorptionAndCancellation)
+{
+    using namespace Phantom;
+    Volume::MediumScene medium;std::string error;
+    Math::Matrix4df matrix(1);matrix[3]=Math::Vector4df(-.5f,-.5f,-.5f,1);
+    ASSERT_TRUE(medium.add(Volume::ScalarGrid3d({1,1,1},1),matrix,{1,1,0,0},error));
+    RayTracer::RenderSettings settings;settings.width=4;settings.height=4;settings.samplesPerPixel=1;settings.maxDepth=1;settings.quiet=true;settings.medium=&medium;
+    RayTracer::RtEnvironment white;white.width=white.height=1;white.rgb={1,1,1};settings.environment=&white;
+    RayTracer::RtCameraSpec camera;camera.lookFrom[0]=camera.lookFrom[1]=0;camera.lookFrom[2]=2;
+    camera.lookAt[0]=camera.lookAt[1]=camera.lookAt[2]=0;camera.fovDeg=.01;
+    Graphics::Imageuc image;ASSERT_TRUE(RayTracer::PathTracer(settings).render({},camera,image));
+    EXPECT_NEAR(image.getValues()[0],255.999*std::exp(-.5),2);
+    std::atomic<bool> cancel{true};settings.cancel=&cancel;
+    EXPECT_FALSE(RayTracer::PathTracer(settings).render({},camera,image));
+}
 
 // ---------------------------------------------------------------------------
 // Group 1: Struct default values

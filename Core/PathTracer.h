@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+namespace Phantom::Volume { class MediumScene; }
+
 namespace Phantom::RayTracer {
 
 // An equirectangular HDR panorama (row 0 = zenith, u = atan2(z, x) / 2pi + 0.5, the same mapping the viewport's environment
@@ -35,6 +37,8 @@ struct RenderSettings {
     const std::atomic<bool>* cancel = nullptr;  // set to true to stop early: render() then returns false
     std::atomic<int>* progressRows = nullptr;   // number of finished image rows
     const RtEnvironment* environment = nullptr; // optional panorama sky for triangle-scene renders (the caller owns it)
+    const Volume::MediumScene* medium = nullptr; // immutable density snapshot; explicit lights are installed by the caller
+    float mediumAmbient = 0; // constant isotropic environment source (single scattering approximation)
 };
 
 struct RtCameraSpec {

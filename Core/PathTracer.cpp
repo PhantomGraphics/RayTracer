@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "PathTracer.h"
+#include "CGLib/Volume/Core/MediumScene.h"
 
 #include "../../CGLib/Math/Core/Vector3d.h"
 #include "../../CGLib/Space/Core/BVH.h"
@@ -471,7 +472,8 @@ static Vec3 gradientSky(const Vec3& dir)
 // Directional lights are treated as infinitely far (no distance falloff, shadow ray unbounded);
 // point lights get inverse-square falloff and a shadow ray clipped to the light's distance.
 static Vec3 sampleDirectLighting(const HitRecord& record, const Hittable& world,
-                                  const std::vector<RtLight>& lights, Random& random)
+                                  const std::vector<RtLight>& lights, Random& random,
+                                  const Volume::MediumScene* medium=nullptr,const std::atomic<bool>* cancel=nullptr,std::atomic<bool>* incomplete=nullptr)
 {
     Vec3 sum(0.0);
     for (const auto& light : lights) {
@@ -519,20 +521,32 @@ static Vec3 sampleDirectLighting(const HitRecord& record, const Hittable& world,
         if (world.hit(shadowRay, 1e-4, maxDist - 1e-3, shadowRec)) continue; // occluded
 
         const Vec3 lightColor(light.color[0], light.color[1], light.color[2]);
-        sum += lightColor * (light.intensity * falloff * ndotl);
+        float transmission=1;
+        if(medium){bool capped=false;transmission=medium->transmission({Math::Vector4df(record.position,float(std::min(maxDist,1e30))),Math::Vector4df(toLight,0)},Volume::MediumMarch{},capped,cancel);if(capped&&incomplete)incomplete->store(true);}
+        sum += lightColor * (light.intensity * falloff * ndotl * transmission);
     }
     return sum;
 }
 
 // `env` (may be null) replaces the gradient sky; `primary` marks a camera ray, which sees the panorama only when env->background.
 static Vec3 traceGltf(const Ray& ray, const Hittable& world, int depth, Random& random,
-                       const std::vector<RtLight>& lights, const RtEnvironment* env = nullptr, bool primary = true)
+                       const std::vector<RtLight>& lights, const RtEnvironment* env = nullptr, bool primary = true,
+                       const Volume::MediumScene* medium=nullptr,const std::atomic<bool>* cancel=nullptr,std::atomic<bool>* incomplete=nullptr,float ambient=0)
 {
     if (depth <= 0) return Vec3(0.0);
 
     HitRecord record;
-    if (!world.hit(ray, 1e-4, kInfinity, record))
-        return env && env->valid() && (!primary || env->background) ? environmentSky(*env, ray.direction) : gradientSky(ray.direction);
+    const bool hit=world.hit(ray, 1e-4, kInfinity, record);
+    Vec3 scatter(0);float transmission=1;
+    if(medium){
+        const double length=glm::length(ray.direction);
+        Volume::MediumMarch march;march.ambient=ambient;
+        auto result=medium->integrate({Math::Vector4df(ray.origin,float(hit?record.t*length:1e30)),Math::Vector4df(ray.direction/length,0)},march,
+            [&](const Math::Vector3df& o,const Math::Vector3df& d,float distance){HitRecord shadow;return world.hit({Vec3(o),Vec3(d)},1e-4,double(distance)-1e-4,shadow);},cancel);
+        scatter=Vec3(result.radianceTransmittance);transmission=result.radianceTransmittance.w;
+        if(result.status.y!=0&&incomplete)incomplete->store(true);
+    }
+    if(!hit)return scatter+double(transmission)*(env && env->valid() && (!primary || env->background) ? environmentSky(*env, ray.direction) : gradientSky(ray.direction));
 
     const Vec3 emitted = record.material->emitted(record.u, record.v);
 
@@ -540,18 +554,18 @@ static Vec3 traceGltf(const Ray& ray, const Hittable& world, int depth, Random& 
     if (!lights.empty()) {
         const Vec3 brdf = record.material->directLightBRDF(record);
         if (brdf.x > 0.0 || brdf.y > 0.0 || brdf.z > 0.0)
-            direct = brdf * sampleDirectLighting(record, world, lights, random);
+            direct = brdf * sampleDirectLighting(record, world, lights, random,medium,cancel,incomplete);
     }
 
     Ray  scattered;
     Vec3 attenuation;
     if (!record.material->scatter(ray, record, attenuation, scattered, random))
-        return emitted + direct;
+        return scatter+double(transmission)*(emitted + direct);
 
-    const Vec3 indirect = traceGltf(scattered, world, depth - 1, random, lights, env, false);
-    return emitted + direct + Vec3(attenuation.x * indirect.x,
+    const Vec3 indirect = traceGltf(scattered, world, depth - 1, random, lights, env, false,medium,cancel,incomplete,ambient);
+    return scatter+double(transmission)*(emitted + direct + Vec3(attenuation.x * indirect.x,
                                     attenuation.y * indirect.y,
-                                    attenuation.z * indirect.z);
+                                    attenuation.z * indirect.z));
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,13 +1358,17 @@ static bool renderTriangleSceneWithTextures(
         cam.fovDeg,
         static_cast<double>(settings.width) / settings.height);
 
+    std::atomic<bool> incomplete{false};
+    std::string mediumError;
+    Volume::MediumMarch mediumMarch;mediumMarch.ambient=settings.mediumAmbient;
+    if(settings.medium&&!settings.medium->validate(mediumMarch,mediumError))return false;
     renderRowsParallel(output, camera, settings.width, settings.height,
                         settings.samplesPerPixel, settings.randomSeed,
                         [&](const Ray& ray, Random& random) {
-                            return traceGltf(ray, world, settings.maxDepth, random, lights, settings.environment, true);
+                            return traceGltf(ray, world, settings.maxDepth, random, lights, settings.environment, true,settings.medium,settings.cancel,&incomplete,settings.mediumAmbient);
                         },
                         settings.cancel, settings.progressRows);
-    if (settings.cancel && settings.cancel->load()) return false;
+    if (incomplete.load() || (settings.cancel && settings.cancel->load())) return false;
 
     const auto end = std::chrono::steady_clock::now();
     if (!settings.quiet)
@@ -1450,6 +1468,7 @@ bool PathTracer::render(const std::vector<RtTriangle>& triangles,
                         const RtCameraSpec& cam,
                         Graphics::Imageuc& output) const
 {
+    if(settings_.medium)return renderTriangleSceneWithTextures(triangles,cam,settings_,output,{},{});
     return renderTriangleScene(triangles, cam, settings_, output);
 }
 

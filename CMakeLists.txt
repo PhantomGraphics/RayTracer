@@ -69,6 +69,7 @@ include(PhantomVulkanApp)
 phantom_add_math_core()
 phantom_add_graphics_core()
 phantom_add_space_core()
+phantom_add_volume_core()
 
 add_library(RayTracerCore STATIC
     ${RAYTRACER_ROOT}/Core/EnvironmentLoader.cpp
@@ -78,7 +79,7 @@ add_library(RayTracerCore STATIC
     ${RAYTRACER_ROOT}/Core/PBVRResampler.cpp
 )
 target_include_directories(RayTracerCore PRIVATE ${REPO_ROOT})
-target_link_libraries(RayTracerCore PUBLIC MathCore GraphicsCore SpaceCore)
+target_link_libraries(RayTracerCore PUBLIC MathCore GraphicsCore SpaceCore VolumeCore)
 target_compile_options(RayTracerCore PRIVATE ${PHANTOM_WARN_FLAGS})
 
 # CPU surface-particle transport experiment; no Vulkan dependency.
