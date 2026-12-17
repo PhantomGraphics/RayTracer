@@ -470,3 +470,45 @@ TEST(PathTracer, EmitterBehindClearGlassStillLightsDiffuseSurface)
     EXPECT_GT(glazed, open * 0.75) << "open=" << open;
     EXPECT_LT(glazed, open * 1.05) << "open=" << open;
 }
+
+namespace {
+// A closed box (12 triangles, outward normals) made of glass.
+void appendGlassBox(std::vector<Phantom::RayTracer::RtTriangle>& out, const double c[3], const double h[3])
+{
+    using Phantom::RayTracer::RtTriangle;
+    const auto corner = [&](int i, double* p) { p[0] = c[0] + ((i & 1) ? h[0] : -h[0]); p[1] = c[1] + ((i & 2) ? h[1] : -h[1]); p[2] = c[2] + ((i & 4) ? h[2] : -h[2]); };
+    // Quads as corner indices, counter-clockwise seen from outside.
+    const int quads[6][4] = { {0,2,3,1}, {4,5,7,6}, {0,1,5,4}, {2,6,7,3}, {0,4,6,2}, {1,3,7,5} };
+    for (const auto& q : quads)
+        for (int part = 0; part < 2; ++part) {
+            const int t[3] = { q[0], q[part == 0 ? 1 : 2], q[part == 0 ? 2 : 3] };
+            RtTriangle tri;
+            corner(t[0], tri.v0); corner(t[1], tri.v1); corner(t[2], tri.v2);
+            tri.transmission = 1.0; tri.ior = 1.5; tri.albedo[0] = tri.albedo[1] = tri.albedo[2] = 1.0;
+            out.push_back(tri);
+        }
+}
+}
+
+// Many camera and bounce rays through a large thin slab must never be mistaken for nested or open glass.
+TEST(PathTracer, ThinGlassSlabOverFloorRendersWithoutDielectricDiagnostic)
+{
+    GlassFixture fixture;
+    fixture.settings.width = 160; fixture.settings.height = 90;
+    fixture.settings.samplesPerPixel = 64; fixture.settings.maxDepth = 8;
+    fixture.camera.lookFrom[0] = 0.0; fixture.camera.lookFrom[1] = 2.0; fixture.camera.lookFrom[2] = 6.0;
+    fixture.camera.lookAt[0] = 0.0; fixture.camera.lookAt[1] = 0.8; fixture.camera.lookAt[2] = 0.0;
+    fixture.camera.fovDeg = 40.0;
+    std::vector<RtTriangle> scene;
+    const double centre[3] = {0.0, 0.9, 0.0}, half[3] = {1.0, 0.7, 0.03};
+    appendGlassBox(scene, centre, half);
+    for (const bool flip : {false, true}) {
+        RtTriangle floor;
+        floor.v0[0] = -20; floor.v0[2] = -20; floor.v1[0] = 20; floor.v1[2] = flip ? 20 : -20; floor.v2[0] = flip ? -20 : 20; floor.v2[2] = 20;
+        if (flip) { floor.v1[0] = 20; floor.v2[0] = -20; }
+        floor.albedo[0] = floor.albedo[1] = floor.albedo[2] = 0.8;
+        scene.push_back(floor);
+    }
+    Graphics::Imageuc image;
+    EXPECT_TRUE(PathTracer(fixture.settings).render(scene, fixture.camera, image));
+}

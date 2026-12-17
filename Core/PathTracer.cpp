@@ -622,7 +622,9 @@ static Vec3 traceGltf(const Ray& ray, const Hittable& world, int depth, Random& 
     if (depth <= 0 || invalidDielectric.load(std::memory_order_relaxed)) return Vec3(0.0);
 
     HitRecord record;
-    const bool hit = world.hit(ray, 1e-4, kInfinity, record);
+    // A ray that entered a shell within 1e-4 of an edge leaves through the side face closer than that. Skipping that hit would let the ray carry on inside
+    // the shell's medium past the surface (and later be reported as an open shell), so rays in glass use a minimum distance only above rounding error.
+    const bool hit = world.hit(ray, ray.glass ? 1e-9 : 1e-4, kInfinity, record);
     const GlassMedium* boundary = hit ? record.material->glassMedium() : nullptr;
     const GlassMedium* glass = ray.glass;
     if ((glass && (!hit || (boundary && record.frontFace))) ||
