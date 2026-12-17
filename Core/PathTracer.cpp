@@ -72,9 +72,23 @@ Vec3 randomOnHemisphere(const Vec3& normal, Random& random)
     return dir;
 }
 
+struct GlassMedium {
+    Vec3 attenuationColor;
+    double attenuationDistance;
+
+    Vec3 transmittance(double distance) const
+    {
+        if (attenuationDistance <= 0.0 || distance <= 0.0) return Vec3(1.0);
+        return glm::pow(attenuationColor, Vec3(distance / attenuationDistance));
+    }
+};
+
 struct Ray {
     Vec3 origin;
     Vec3 direction;
+
+    const GlassMedium* glass = nullptr;
+    bool diffuseBounce = false;
 
     Vec3 at(const double t) const { return origin + direction * t; }
 };
@@ -87,6 +101,7 @@ struct HitRecord {
     std::shared_ptr<Material> material;
     double t = 0.0;
     bool frontFace = true;
+    bool sampledEmitter = false;
     double u = 0.0; // texture coordinate
     double v = 0.0; // texture coordinate
     // A point of a point cloud carries its own albedo (linear): when set, it replaces the material's base colour and texture.
@@ -288,7 +303,8 @@ public:
     // diffuse (Lambertian) lobe only -- the specular lobe is still handled by the existing
     // importance-sampled indirect path in scatter(), so it is intentionally excluded here to
     // avoid double counting.
-    virtual Vec3 directLightBRDF(const HitRecord& /*record*/) const { return Vec3(0.0); }
+    virtual Vec3 directLightBRDF(const HitRecord&, const Vec3&) const { return Vec3(0.0); }
+    virtual const GlassMedium* glassMedium() const { return nullptr; }
 };
 
 class Lambertian : public Material {
@@ -379,9 +395,9 @@ public:
              std::shared_ptr<Material> mat,
              glm::dvec2 uv0 = {0.0, 0.0},
              glm::dvec2 uv1 = {0.0, 0.0},
-             glm::dvec2 uv2 = {0.0, 0.0})
+             glm::dvec2 uv2 = {0.0, 0.0}, bool sampledEmitter = false)
         : m_v0(v0), m_v1(v1), m_v2(v2), m_mat(std::move(mat))
-        , m_uv0(uv0), m_uv1(uv1), m_uv2(uv2)
+        , m_uv0(uv0), m_uv1(uv1), m_uv2(uv2), m_sampledEmitter(sampledEmitter)
     {
         m_normal = glm::normalize(glm::cross(v1 - v0, v2 - v0));
     }
@@ -414,6 +430,8 @@ public:
         rec.t        = t;
         rec.position = ray.at(t);
         rec.material = m_mat;
+        rec.hasColor = false;
+        rec.sampledEmitter = m_sampledEmitter;
         rec.setFaceNormal(ray, m_normal);
         return true;
     }
@@ -433,6 +451,7 @@ private:
     Vec3 m_v0, m_v1, m_v2, m_normal;
     std::shared_ptr<Material> m_mat;
     glm::dvec2 m_uv0, m_uv1, m_uv2;
+    bool m_sampledEmitter;
 };
 
 // ---------------------------------------------------------------------------
@@ -528,44 +547,114 @@ static Vec3 sampleDirectLighting(const HitRecord& record, const Hittable& world,
     return sum;
 }
 
+struct MeshEmitter {
+    Vec3 vertex, edgeU, edgeV, normal;
+    glm::dvec2 uv0, uv1, uv2;
+    std::shared_ptr<Material> material;
+    double cumulativeArea;
+};
+
+static Vec3 sampleMeshLighting(const HitRecord& record, const Hittable& world,
+    const std::vector<MeshEmitter>& emitters, Random& random, const GlassMedium* glass,
+    const Volume::MediumScene* medium, const std::atomic<bool>* cancel, std::atomic<bool>* incomplete)
+{
+    const double totalArea = emitters.back().cumulativeArea;
+    const double target = totalArea * random.next01();
+    const auto it = std::upper_bound(emitters.begin(), emitters.end(), target,
+        [](double area, const MeshEmitter& emitter) { return area < emitter.cumulativeArea; });
+    const auto& light = it == emitters.end() ? emitters.back() : *it;
+
+    const double root = std::sqrt(random.next01());
+    const double v = root * random.next01();
+    const double u = root - v;
+    const Vec3 delta = light.vertex + u * light.edgeU + v * light.edgeV - record.position;
+    const double distanceSquared = glm::dot(delta, delta);
+    if (distanceSquared <= 1e-8) return Vec3(0.0);
+    const double distance = std::sqrt(distanceSquared);
+    const Vec3 direction = delta / distance;
+    const double cosSurface = glm::dot(record.normal, direction);
+    // Emission is visible from both sides, including when reached by a camera ray.
+    const double cosLight = std::abs(glm::dot(light.normal, direction));
+    if (cosSurface <= 0.0 || cosLight <= 0.0) return Vec3(0.0);
+
+    HitRecord shadow;
+    if (world.hit({record.position, direction}, 1e-4, distance - 1e-4, shadow)) return Vec3(0.0);
+    const auto uv = (1.0 - root) * light.uv0 + u * light.uv1 + v * light.uv2;
+    Vec3 radiance = light.material->emitted(uv.x, uv.y);
+    if (glass) radiance *= glass->transmittance(distance);
+    if (medium) {
+        bool capped = false;
+        radiance *= medium->transmission({Math::Vector4df(record.position, float(distance)),
+            Math::Vector4df(direction, 0)}, Volume::MediumMarch{}, capped, cancel);
+        if (capped && incomplete) incomplete->store(true);
+    }
+    return radiance * (totalArea * cosSurface * cosLight / distanceSquared);
+}
+
 // `env` (may be null) replaces the gradient sky; `primary` marks a camera ray, which sees the panorama only when env->background.
 static Vec3 traceGltf(const Ray& ray, const Hittable& world, int depth, Random& random,
-                       const std::vector<RtLight>& lights, const RtEnvironment* env = nullptr, bool primary = true,
-                       const Volume::MediumScene* medium=nullptr,const std::atomic<bool>* cancel=nullptr,std::atomic<bool>* incomplete=nullptr,float ambient=0)
+                       const std::vector<RtLight>& lights, const std::vector<MeshEmitter>& emitters,
+                       const RenderSettings& settings, std::atomic<bool>& incomplete,
+                       std::atomic<bool>& invalidDielectric, bool primary = true)
 {
-    if (depth <= 0) return Vec3(0.0);
+    if (depth <= 0 || invalidDielectric.load(std::memory_order_relaxed)) return Vec3(0.0);
 
     HitRecord record;
-    const bool hit=world.hit(ray, 1e-4, kInfinity, record);
-    Vec3 scatter(0);float transmission=1;
-    if(medium){
-        const double length=glm::length(ray.direction);
-        Volume::MediumMarch march;march.ambient=ambient;
-        auto result=medium->integrate({Math::Vector4df(ray.origin,float(hit?record.t*length:1e30)),Math::Vector4df(ray.direction/length,0)},march,
-            [&](const Math::Vector3df& o,const Math::Vector3df& d,float distance){HitRecord shadow;return world.hit({Vec3(o),Vec3(d)},1e-4,double(distance)-1e-4,shadow);},cancel);
-        scatter=Vec3(result.radianceTransmittance);transmission=result.radianceTransmittance.w;
-        if(result.status.y!=0&&incomplete)incomplete->store(true);
+    const bool hit = world.hit(ray, 1e-4, kInfinity, record);
+    const GlassMedium* boundary = hit ? record.material->glassMedium() : nullptr;
+    const GlassMedium* glass = ray.glass;
+    if ((glass && (!hit || (boundary && record.frontFace))) ||
+        (!glass && boundary && !record.frontFace && !primary)) {
+        invalidDielectric.store(true);
+        return Vec3(0.0);
     }
-    if(!hit)return scatter+double(transmission)*(env && env->valid() && (!primary || env->background) ? environmentSky(*env, ray.direction) : gradientSky(ray.direction));
+    // A camera ray can start inside a single dielectric shell.
+    if (!glass && boundary && !record.frontFace) glass = boundary;
 
-    const Vec3 emitted = record.material->emitted(record.u, record.v);
-
-    Vec3 direct(0.0);
-    if (!lights.empty()) {
-        const Vec3 brdf = record.material->directLightBRDF(record);
-        if (brdf.x > 0.0 || brdf.y > 0.0 || brdf.z > 0.0)
-            direct = brdf * sampleDirectLighting(record, world, lights, random,medium,cancel,incomplete);
+    const auto* env = settings.environment;
+    const auto* medium = settings.medium;
+    const double length = glm::length(ray.direction);
+    Vec3 scatter(0);
+    float transmission = 1;
+    if (medium) {
+        Volume::MediumMarch march;
+        march.ambient = settings.mediumAmbient;
+        auto result = medium->integrate(
+            {Math::Vector4df(ray.origin, float(hit ? record.t * length : 1e30)), Math::Vector4df(ray.direction / length, 0)}, march,
+            [&](const Math::Vector3df& o, const Math::Vector3df& d, float distance) {
+                HitRecord shadow;
+                return world.hit({Vec3(o), Vec3(d)}, 1e-4, double(distance) - 1e-4, shadow);
+            }, settings.cancel);
+        scatter = Vec3(result.radianceTransmittance);
+        transmission = result.radianceTransmittance.w;
+        if (result.status.y != 0) incomplete.store(true);
+    }
+    if (!hit) {
+        const Vec3 sky = env && env->valid() && (!primary || env->background)
+            ? environmentSky(*env, ray.direction) : gradientSky(ray.direction);
+        return scatter + double(transmission) * sky;
     }
 
-    Ray  scattered;
+    // Mesh NEE owns the diffuse-to-emitter paths. Camera and specular paths still see emission.
+    Vec3 radiance = ray.diffuseBounce && record.sampledEmitter
+        ? Vec3(0.0) : record.material->emitted(record.u, record.v);
+    const Vec3 brdf = record.material->directLightBRDF(record, -ray.direction / length);
+    if (glm::any(glm::greaterThan(brdf, Vec3(0.0)))) {
+        if (!lights.empty())
+            radiance += brdf * sampleDirectLighting(record, world, lights, random, medium, settings.cancel, &incomplete);
+        if (!emitters.empty())
+            radiance += brdf * sampleMeshLighting(record, world, emitters, random, glass, medium, settings.cancel, &incomplete);
+    }
+
+    Ray scattered;
     Vec3 attenuation;
-    if (!record.material->scatter(ray, record, attenuation, scattered, random))
-        return scatter+double(transmission)*(emitted + direct);
-
-    const Vec3 indirect = traceGltf(scattered, world, depth - 1, random, lights, env, false,medium,cancel,incomplete,ambient);
-    return scatter+double(transmission)*(emitted + direct + Vec3(attenuation.x * indirect.x,
-                                    attenuation.y * indirect.y,
-                                    attenuation.z * indirect.z));
+    Ray incident = ray;
+    incident.glass = glass;
+    if (record.material->scatter(incident, record, attenuation, scattered, random))
+        radiance += attenuation * traceGltf(scattered, world, depth - 1, random,
+            lights, emitters, settings, incomplete, invalidDielectric, false);
+    if (glass) radiance *= glass->transmittance(record.t * length);
+    return scatter + double(transmission) * radiance;
 }
 
 // ---------------------------------------------------------------------------
@@ -680,11 +769,13 @@ private:
 // ---------------------------------------------------------------------------
 // PbrMaterial — Cook-Torrance metallic-roughness (simplified path tracer form)
 // ---------------------------------------------------------------------------
-double schlickFresnel(double cosTheta, double ior)
+// Unpolarized dielectric Fresnel. The refraction test handles total internal reflection.
+double dielectricFresnel(double cosIncident, double cosTransmitted, double eta)
 {
-    double r0 = (1.0 - ior) / (1.0 + ior);
-    r0 = r0 * r0;
-    return r0 + (1.0 - r0) * std::pow(1.0 - cosTheta, 5.0);
+    if (eta == 1.0) return 0.0;
+    const double s = (eta * cosIncident - cosTransmitted) / (eta * cosIncident + cosTransmitted);
+    const double p = (cosIncident - eta * cosTransmitted) / (cosIncident + eta * cosTransmitted);
+    return 0.5 * (s * s + p * p);
 }
 
 Vec3 schlickFresnelVec(double cosTheta, const Vec3& f0)
@@ -733,13 +824,17 @@ public:
         double ior,
         std::shared_ptr<Texture> baseColorTex  = nullptr,
         std::shared_ptr<Texture> metalRoughTex = nullptr,
-        std::shared_ptr<Texture> emissiveTex   = nullptr)
+        std::shared_ptr<Texture> emissiveTex   = nullptr,
+        const Vec3& attenuationColor = Vec3(1.0), double attenuationDistance = 0.0,
+        bool thinSurface = false)
         : m_albedo(albedo)
         , m_metallic(metallic)
         , m_roughness(roughness)
         , m_emission(emission)
         , m_transmission(transmission)
         , m_ior(ior)
+        , m_glass{attenuationColor, attenuationDistance}
+        , m_thinSurface(thinSurface)
         , m_baseColorTex(std::move(baseColorTex))
         , m_metalRoughTex(std::move(metalRoughTex))
         , m_emissiveTex(std::move(emissiveTex))
@@ -752,7 +847,12 @@ public:
         return m_emission;
     }
 
-    Vec3 directLightBRDF(const HitRecord& record) const override
+    const GlassMedium* glassMedium() const override
+    {
+        return m_transmission > 0.0 && !m_thinSurface ? &m_glass : nullptr;
+    }
+
+    Vec3 directLightBRDF(const HitRecord& record, const Vec3& wo) const override
     {
         const Vec3 effectiveAlbedo = record.hasColor ? record.color : m_baseColorTex
             ? srgbToLinear(m_baseColorTex->sample(record.u, record.v))
@@ -762,7 +862,10 @@ public:
             effectiveMetallic = m_metalRoughTex->sample(record.u, record.v).z; // B channel
         }
         // Lambertian diffuse lobe only (see base-class doc comment) -- metals have no diffuse term.
-        return effectiveAlbedo * ((1.0 - effectiveMetallic) / kPi);
+        const Vec3 f0 = Vec3(0.04) * (1.0 - effectiveMetallic) + effectiveAlbedo * effectiveMetallic;
+        const Vec3 fresnel = schlickFresnelVec(std::max(0.0, glm::dot(wo, record.normal)), f0);
+        return effectiveAlbedo * (Vec3(1.0) - fresnel) *
+            ((1.0 - effectiveMetallic) * (1.0 - m_transmission) / kPi);
     }
 
     bool scatter(const Ray& rayIn,
@@ -788,13 +891,34 @@ public:
         const Vec3 wo = -glm::normalize(rayIn.direction);
         const double cosTheta = std::max(0.0, glm::dot(wo, n));
 
+        // Choose the dielectric and opaque lobes by their material weights.
+        // On the dielectric lobe the Fresnel probabilities are already the energy fractions.
+        if (m_transmission > 0.0 && random.next01() < m_transmission) {
+            const double eta = m_thinSurface || record.frontFace ? 1.0 / m_ior : m_ior;
+            const Vec3 refracted = glm::refract(-wo, n, eta);
+            const bool totalReflection = glm::dot(refracted, refracted) == 0.0;
+            double fresnel = totalReflection ? 1.0
+                : dielectricFresnel(cosTheta, std::abs(glm::dot(refracted, n)), eta);
+            // Sum the internal reflections of an infinitesimally thin parallel plate.
+            if (m_thinSurface) fresnel = 2.0 * fresnel / (1.0 + fresnel);
+
+            attenuation = Vec3(1.0);
+            if (totalReflection || random.next01() < fresnel) {
+                scattered = {record.position, glm::reflect(-wo, n), rayIn.glass};
+            } else if (m_thinSurface) {
+                scattered = {record.position, -wo, rayIn.glass};
+            } else {
+                scattered = {record.position, refracted, record.frontFace ? &m_glass : nullptr};
+            }
+            return true;
+        }
+
         // Schlick Fresnel F0: metal=albedo, dielectric=0.04
         const Vec3 f0 = Vec3(0.04) * (1.0 - effectiveMetallic) + effectiveAlbedo * effectiveMetallic;
         const Vec3 F = schlickFresnelVec(cosTheta, f0);
         const double fLum = 0.2126 * F.x + 0.7152 * F.y + 0.0722 * F.z;
 
         const double pReflect  = fLum;
-        const double pTransmit = m_transmission * (1.0 - fLum);
 
         const double rng = random.next01();
 
@@ -803,33 +927,16 @@ public:
             const Vec3 mirror = glm::reflect(-wo, n);
             const Vec3 dir = sampleGGX(mirror, effectiveRoughness, random);
             if (glm::dot(dir, n) <= 0.0) return false;
-            scattered = Ray{ record.position, dir };
+            scattered = Ray{ record.position, dir, rayIn.glass };
             attenuation = F / pReflect;
             return true;
         }
-        else if (rng < pReflect + pTransmit) {
-            // --- Transmission (refraction) ---
-            const double ratio = record.frontFace ? (1.0 / m_ior) : m_ior;
-            const double cos2 = glm::dot(-glm::normalize(rayIn.direction), n);
-            const double schlick = schlickFresnel(cos2, m_ior);
-            if (random.next01() < schlick) {
-                // Total internal reflection fallback
-                const Vec3 dir = glm::reflect(glm::normalize(rayIn.direction), n);
-                scattered = Ray{ record.position, dir };
-                attenuation = effectiveAlbedo;
-                return true;
-            }
-            const Vec3 refracted = glm::refract(glm::normalize(rayIn.direction), n, ratio);
-            scattered = Ray{ record.position, refracted };
-            attenuation = effectiveAlbedo / pTransmit;
-            return true;
-        }
         else {
-            // --- Diffuse (Lambertian) — only for non-metallic ---
             if (effectiveMetallic >= 1.0 - 1e-4) return false;
-            const Vec3 dir = randomOnHemisphere(n, random);
-            scattered = Ray{ record.position, dir };
-            const double pDiffuse = 1.0 - pReflect - pTransmit;
+            const Vec3 direction = n + randomUnitVector(random);
+            const Vec3 dir = glm::dot(direction, direction) > 1e-12 ? glm::normalize(direction) : n;
+            scattered = Ray{ record.position, dir, rayIn.glass, true };
+            const double pDiffuse = 1.0 - pReflect;
             if (pDiffuse < 1e-6) return false;
             attenuation = effectiveAlbedo * (1.0 - effectiveMetallic) * (Vec3(1.0) - F) / pDiffuse;
             return true;
@@ -843,6 +950,8 @@ private:
     Vec3   m_emission     = Vec3(0.0);
     double m_transmission = 0.0;
     double m_ior          = 1.5;
+    GlassMedium m_glass;
+    bool m_thinSurface;
     std::shared_ptr<Texture> m_baseColorTex;
     std::shared_ptr<Texture> m_metalRoughTex;
     std::shared_ptr<Texture> m_emissiveTex;
@@ -889,6 +998,7 @@ public:
         record.u = 0.0;
         record.v = 0.0;
         record.hasColor = true;
+        record.sampledEmitter = false;
         if (m_cloud.useUniformColor) record.color = m_uniform * m_tint;
         else if (data.colors()) {
             const float* c = data.colors() + 3 * static_cast<size_t>(h.index);
@@ -1318,24 +1428,30 @@ static bool renderTriangleSceneWithTextures(
               << ", depth=" << settings.maxDepth << std::endl;
 
     HittableList flat;
+    std::vector<MeshEmitter> emitters;
+    double totalArea = 0.0;
     for (const auto& tri : triangles) {
+        const Vec3 v0(tri.v0[0], tri.v0[1], tri.v0[2]);
+        const Vec3 v1(tri.v1[0], tri.v1[1], tri.v1[2]);
+        const Vec3 v2(tri.v2[0], tri.v2[1], tri.v2[2]);
+        const Vec3 emission(tri.emission[0], tri.emission[1], tri.emission[2]);
+        const glm::dvec2 uv0(tri.uv0[0], tri.uv0[1]);
+        const glm::dvec2 uv1(tri.uv1[0], tri.uv1[1]);
+        const glm::dvec2 uv2(tri.uv2[0], tri.uv2[1]);
         auto mat = std::make_shared<PbrMaterial>(
-            Vec3(tri.albedo[0],   tri.albedo[1],   tri.albedo[2]),
-            tri.metallic,
-            tri.roughness,
-            Vec3(tri.emission[0], tri.emission[1], tri.emission[2]),
-            0.0, 1.5,
-            getTex(tri.baseColorTextureIndex),
-            getTex(tri.metallicRoughnessTextureIndex),
-            getTex(tri.emissiveTextureIndex));
-        flat.add(std::make_shared<Triangle>(
-            Vec3(tri.v0[0], tri.v0[1], tri.v0[2]),
-            Vec3(tri.v1[0], tri.v1[1], tri.v1[2]),
-            Vec3(tri.v2[0], tri.v2[1], tri.v2[2]),
-            std::move(mat),
-            glm::dvec2(tri.uv0[0], tri.uv0[1]),
-            glm::dvec2(tri.uv1[0], tri.uv1[1]),
-            glm::dvec2(tri.uv2[0], tri.uv2[1])));
+            Vec3(tri.albedo[0], tri.albedo[1], tri.albedo[2]), tri.metallic, tri.roughness, emission,
+            tri.transmission, tri.ior, getTex(tri.baseColorTextureIndex),
+            getTex(tri.metallicRoughnessTextureIndex), getTex(tri.emissiveTextureIndex),
+            Vec3(tri.attenuation[0], tri.attenuation[1], tri.attenuation[2]),
+            tri.attenuationDistance, tri.thinSurface);
+        const Vec3 cross = glm::cross(v1 - v0, v2 - v0);
+        const double twiceArea = glm::length(cross);
+        const bool sampledEmitter = twiceArea > 0.0 && glm::any(glm::greaterThan(emission, Vec3(0.0)));
+        if (sampledEmitter) {
+            totalArea += 0.5 * twiceArea;
+            emitters.push_back({v0, v1 - v0, v2 - v0, cross / twiceArea, uv0, uv1, uv2, mat, totalArea});
+        }
+        flat.add(std::make_shared<Triangle>(v0, v1, v2, std::move(mat), uv0, uv1, uv2, sampledEmitter));
     }
 
     // Point clouds are objects of the same scene: one hittable each, the points themselves behind the cloud's own BVH.
@@ -1359,15 +1475,22 @@ static bool renderTriangleSceneWithTextures(
         static_cast<double>(settings.width) / settings.height);
 
     std::atomic<bool> incomplete{false};
+    std::atomic<bool> invalidDielectric{false};
     std::string mediumError;
     Volume::MediumMarch mediumMarch;mediumMarch.ambient=settings.mediumAmbient;
     if(settings.medium&&!settings.medium->validate(mediumMarch,mediumError))return false;
     renderRowsParallel(output, camera, settings.width, settings.height,
                         settings.samplesPerPixel, settings.randomSeed,
                         [&](const Ray& ray, Random& random) {
-                            return traceGltf(ray, world, settings.maxDepth, random, lights, settings.environment, true,settings.medium,settings.cancel,&incomplete,settings.mediumAmbient);
+                            return traceGltf(ray, world, settings.maxDepth, random, lights, emitters, settings, incomplete, invalidDielectric);
                         },
                         settings.cancel, settings.progressRows);
+    if (invalidDielectric.load()) {
+        if (settings.invalidDielectric) settings.invalidDielectric->store(true);
+        else std::cerr << "Nested glass and open or reversed solid glass are unsupported. "
+            "Use closed shells with outward-facing normals or thin surfaces for single sheets.\n";
+        return false;
+    }
     if (incomplete.load() || (settings.cancel && settings.cancel->load())) return false;
 
     const auto end = std::chrono::steady_clock::now();
@@ -1383,54 +1506,7 @@ bool renderTriangleScene(const std::vector<RtTriangle>& triangles,
                          const RenderSettings&          settings,
                          Graphics::Imageuc&             output)
 {
-    if (settings.width <= 0 || settings.height <= 0 ||
-        settings.samplesPerPixel <= 0 || settings.maxDepth <= 0)
-        return false;
-
-    const auto start = std::chrono::steady_clock::now();
-    std::cout << "Rendering glTF scene (" << triangles.size() << " triangles): "
-              << settings.width << "x" << settings.height
-              << ", spp=" << settings.samplesPerPixel
-              << ", depth=" << settings.maxDepth << std::endl;
-
-    HittableList flat;
-    for (const auto& tri : triangles) {
-        auto mat = std::make_shared<PbrMaterial>(
-            Vec3(tri.albedo[0],   tri.albedo[1],   tri.albedo[2]),
-            tri.metallic,
-            tri.roughness,
-            Vec3(tri.emission[0], tri.emission[1], tri.emission[2]),
-            0.0, 1.5);
-        flat.add(std::make_shared<Triangle>(
-            Vec3(tri.v0[0], tri.v0[1], tri.v0[2]),
-            Vec3(tri.v1[0], tri.v1[1], tri.v1[2]),
-            Vec3(tri.v2[0], tri.v2[1], tri.v2[2]),
-            std::move(mat),
-            glm::dvec2(tri.uv0[0], tri.uv0[1]),
-            glm::dvec2(tri.uv1[0], tri.uv1[1]),
-            glm::dvec2(tri.uv2[0], tri.uv2[1])));
-    }
-
-    const BvhHittableList world(flat.objects());
-    const Camera camera(
-        Vec3(cam.lookFrom[0], cam.lookFrom[1], cam.lookFrom[2]),
-        Vec3(cam.lookAt[0],   cam.lookAt[1],   cam.lookAt[2]),
-        Vec3(cam.up[0],       cam.up[1],        cam.up[2]),
-        cam.fovDeg,
-        static_cast<double>(settings.width) / settings.height);
-
-    static const std::vector<RtLight> kNoLights;
-    renderRowsParallel(output, camera, settings.width, settings.height,
-                        settings.samplesPerPixel, settings.randomSeed,
-                        [&](const Ray& ray, Random& random) {
-                            return traceGltf(ray, world, settings.maxDepth, random, kNoLights);
-                        });
-
-    const auto end = std::chrono::steady_clock::now();
-    std::cout << "Render complete in "
-              << (std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count() / 1000.0)
-              << " sec" << std::endl;
-    return true;
+    return renderTriangleSceneWithTextures(triangles, cam, settings, output, {}, {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,8 +1544,7 @@ bool PathTracer::render(const std::vector<RtTriangle>& triangles,
                         const RtCameraSpec& cam,
                         Graphics::Imageuc& output) const
 {
-    if(settings_.medium)return renderTriangleSceneWithTextures(triangles,cam,settings_,output,{},{});
-    return renderTriangleScene(triangles, cam, settings_, output);
+    return renderTriangleSceneWithTextures(triangles, cam, settings_, output, {}, {});
 }
 
 bool PathTracer::render(const std::vector<RtTriangle>& triangles,

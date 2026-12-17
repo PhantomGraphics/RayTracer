@@ -18,6 +18,132 @@ TEST(PathTracer, MediumAbsorptionAndCancellation)
     EXPECT_FALSE(RayTracer::PathTracer(settings).render({},camera,image));
 }
 
+namespace {
+using namespace Phantom;
+using namespace Phantom::RayTracer;
+
+RtTriangle glassFace(double z, bool positiveNormal)
+{
+    RtTriangle face;
+    face.v0[0] = -100.0;
+    face.v0[1] = -100.0;
+    face.v1[0] = 100.0;
+    face.v1[1] = -100.0;
+    face.v2[1] = 100.0;
+    face.v0[2] = face.v1[2] = face.v2[2] = z;
+    if (!positiveNormal) {
+        std::swap(face.v1[0], face.v2[0]);
+        std::swap(face.v1[1], face.v2[1]);
+    }
+    face.transmission = 1.0;
+    face.albedo[0] = face.albedo[1] = face.albedo[2] = 0.0;
+    return face;
+}
+
+struct GlassFixture {
+    RtEnvironment furnace{1, 1, {1, 1, 1}};
+    RenderSettings settings;
+    RtCameraSpec camera;
+
+    GlassFixture()
+    {
+        settings.width = settings.height = 4;
+        settings.samplesPerPixel = 2048;
+        settings.maxDepth = 12;
+        settings.environment = &furnace;
+        settings.quiet = true;
+        camera.lookFrom[0] = camera.lookFrom[1] = 0.0;
+        camera.lookFrom[2] = 3.0;
+        camera.lookAt[0] = camera.lookAt[1] = camera.lookAt[2] = 0.0;
+        camera.fovDeg = 0.01;
+    }
+};
+}
+
+TEST(PathTracer, ThinGlassInWhiteFurnace)
+{
+    GlassFixture fixture;
+    auto face = glassFace(0.0, true);
+    face.thinSurface = true;
+    face.attenuation[0] = 0.0;
+    face.attenuationDistance = 1.0;
+    Graphics::Imageuc image;
+    ASSERT_TRUE(PathTracer(fixture.settings).render({face}, fixture.camera, image));
+    EXPECT_GE(image.getValues()[0], 254);
+}
+
+TEST(PathTracer, SolidGlassInWhiteFurnace)
+{
+    GlassFixture fixture;
+    Graphics::Imageuc image;
+    ASSERT_TRUE(PathTracer(fixture.settings).render(
+        {glassFace(1.0, true), glassFace(0.0, false)}, fixture.camera, image));
+    EXPECT_GE(image.getValues()[0], 254);
+}
+
+TEST(PathTracer, IndexMatchedGlassAbsorbsByTravelDistance)
+{
+    GlassFixture fixture;
+    fixture.settings.samplesPerPixel = 4;
+    fixture.camera.lookAt[0] = 2.25; // cos(incidence) = 0.8
+    const auto renderSlab = [&](double thickness) {
+        auto front = glassFace(1.0, true);
+        auto back = glassFace(1.0 - thickness, false);
+        for (auto* face : {&front, &back}) {
+            face->ior = 1.0;
+            face->attenuation[0] = 0.5;
+            face->attenuation[2] = 0.0;
+            face->attenuationDistance = 1.0;
+        }
+        Graphics::Imageuc image;
+        if (!PathTracer(fixture.settings).render({front, back}, fixture.camera, image)) {
+            ADD_FAILURE() << "Glass slab failed to render";
+            return 0.0;
+        }
+        EXPECT_GE(image.getValues()[1], 254);
+        EXPECT_EQ(image.getValues()[2], 0);
+        const double encoded = image.getValues()[0] / 255.0;
+        return encoded * encoded;
+    };
+    const double once = renderSlab(1.0);
+    EXPECT_NEAR(once, std::pow(0.5, 1.0 / 0.8), 0.01);
+    EXPECT_NEAR(renderSlab(2.0), once * once, 0.01);
+}
+
+TEST(PathTracer, TotalInternalReflectionAboveCriticalAngle)
+{
+    GlassFixture fixture;
+    fixture.settings.maxDepth = 2;
+    fixture.camera.lookFrom[2] = 0.0;
+    fixture.camera.lookAt[2] = 1.0;
+    const auto front = glassFace(1.0, true);
+    const auto back = glassFace(-1.0, false);
+    Graphics::Imageuc image;
+
+    // tan(30 degrees) is below the critical angle (about 41.8 degrees for IOR 1.5).
+    fixture.camera.lookAt[0] = 0.57735;
+    ASSERT_TRUE(PathTracer(fixture.settings).render({front, back}, fixture.camera, image));
+    EXPECT_GT(image.getValues()[0], 220);
+
+    fixture.camera.lookAt[0] = 1.0;
+    ASSERT_TRUE(PathTracer(fixture.settings).render({front, back}, fixture.camera, image));
+    EXPECT_EQ(image.getValues()[0], 0);
+}
+
+TEST(PathTracer, NestedSolidGlassReportsDiagnostic)
+{
+    GlassFixture fixture;
+    fixture.settings.samplesPerPixel = 1;
+    std::atomic<bool> invalid{false};
+    fixture.settings.invalidDielectric = &invalid;
+    auto outer = glassFace(1.0, true);
+    auto inner = glassFace(0.5, true);
+    outer.ior = inner.ior = 1.0;
+    Graphics::Imageuc image;
+    EXPECT_FALSE(PathTracer(fixture.settings).render({outer, inner}, fixture.camera, image));
+    EXPECT_TRUE(invalid.load());
+}
+
 // ---------------------------------------------------------------------------
 // Group 1: Struct default values
 // ---------------------------------------------------------------------------

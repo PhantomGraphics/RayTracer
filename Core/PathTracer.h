@@ -38,6 +38,7 @@ struct RenderSettings {
     std::atomic<int>* progressRows = nullptr;   // number of finished image rows
     const RtEnvironment* environment = nullptr; // optional panorama sky for triangle-scene renders (the caller owns it)
     const Volume::MediumScene* medium = nullptr; // immutable density snapshot; explicit lights are installed by the caller
+    std::atomic<bool>* invalidDielectric = nullptr; // set when a ray encounters unsupported dielectric geometry
     float mediumAmbient = 0; // constant isotropic environment source (single scattering approximation)
 };
 
@@ -98,6 +99,12 @@ struct RtTriangle {
     int metallicRoughnessTextureIndex = -1;
     int normalTextureIndex            = -1;
     int emissiveTextureIndex          = -1;
+
+    double transmission = 0.0;
+    double ior = 1.5;
+    double attenuation[3] = {1.0, 1.0, 1.0};
+    double attenuationDistance = 0.0; // zero disables absorption
+    bool thinSurface = false;
 };
 
 struct SceneRenderResult {

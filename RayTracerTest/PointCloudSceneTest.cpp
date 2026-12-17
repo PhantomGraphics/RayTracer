@@ -302,7 +302,8 @@ TEST(PointCloudRenderTest, MetallicAndRoughnessReachThePointsSoAMirrorSphereRefl
     a.albedo[0] = b.albedo[0] = 1.0; a.albedo[1] = b.albedo[1] = 0.0; a.albedo[2] = b.albedo[2] = 0.0;
     a.emission[0] = b.emission[0] = 1.0;   // a lit red wall, so the reflection carries colour
     RenderSettings s = smallSettings(32);
-    s.samplesPerPixel = 16;
+    // The diffuse sky contribution is concentrated at grazing angles around the large emitter.
+    s.samplesPerPixel = 256;
     s.maxDepth = 4;
     PathTracer tracer(s);
 
