@@ -437,3 +437,36 @@ int main(int argc, char** argv)
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+// A lamp on the far side of a glass slab must still light a diffuse floor: shadow rays pass through solid glass (shadowRayThroughGlass).
+TEST(PathTracer, EmitterBehindClearGlassStillLightsDiffuseSurface)
+{
+    GlassFixture fixture;
+    RtEnvironment black{1, 1, {0, 0, 0}};
+    fixture.settings.environment = &black;
+    fixture.settings.samplesPerPixel = 256;
+    fixture.settings.maxDepth = 4;
+    auto floor = glassFace(0.0, true);
+    floor.transmission = 0.0;
+    floor.albedo[0] = floor.albedo[1] = floor.albedo[2] = 1.0;
+    floor.roughness = 1.0;
+    RtTriangle lamp;
+    lamp.v0[0] = 1.0; lamp.v0[1] = -1.0; lamp.v0[2] = 2.5;
+    lamp.v1[0] = 3.0; lamp.v1[1] = -1.0; lamp.v1[2] = 2.5;
+    lamp.v2[0] = 2.0; lamp.v2[1] = 1.0;  lamp.v2[2] = 2.5;
+    lamp.emission[0] = lamp.emission[1] = lamp.emission[2] = 20.0;
+    lamp.albedo[0] = lamp.albedo[1] = lamp.albedo[2] = 0.0;
+    const auto centre = [&](const std::vector<RtTriangle>& scene) {
+        Graphics::Imageuc image;
+        EXPECT_TRUE(PathTracer(fixture.settings).render(scene, fixture.camera, image));
+        return double(image.getValues()[0]);
+    };
+    const double open = centre({floor, lamp});
+    auto front = glassFace(1.0, true);
+    auto back = glassFace(0.5, false);
+    for (auto* face : {&front, &back}) face->ior = 1.0;
+    const double glazed = centre({floor, lamp, front, back});
+    ASSERT_GT(open, 20.0);
+    EXPECT_GT(glazed, open * 0.75) << "open=" << open;
+    EXPECT_LT(glazed, open * 1.05) << "open=" << open;
+}

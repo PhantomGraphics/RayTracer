@@ -487,6 +487,29 @@ static Vec3 gradientSky(const Vec3& dir)
 }
 
 // Next-event estimation against explicit RtLight sources: casts one shadow ray per light from
+// Shadow ray that passes through solid glass. Returns false when something else blocks it; otherwise `transmittance` is what the glass lets
+// through: Beer-Lambert absorption over the distance travelled inside each shell, and a flat 4% reflection loss per boundary (n = 1.5 at normal
+// incidence). The ray is not bent: this is the usual approximation that lets a lamp inside a lens light its surroundings, and it undercounts
+// what refraction would focus or scatter. Nested glass is not supported anyway.
+static bool shadowRayThroughGlass(const Hittable& world, Vec3 origin, const Vec3& direction, double maxDistance, Vec3& transmittance)
+{
+    transmittance = Vec3(1.0);
+    double entryDistance = -1.0;
+    double travelled = 0.0;
+    for (int step = 0; step < 16; ++step) {
+        HitRecord hitRecord;
+        if (!world.hit({origin, direction}, 1e-4, maxDistance - travelled, hitRecord)) return true;
+        const GlassMedium* glass = hitRecord.material ? hitRecord.material->glassMedium() : nullptr;
+        if (!glass) return false;
+        travelled += hitRecord.t;
+        transmittance *= 0.96;
+        if (hitRecord.frontFace) entryDistance = travelled;
+        else if (entryDistance >= 0.0) { transmittance *= glass->transmittance(travelled - entryDistance); entryDistance = -1.0; }
+        origin = hitRecord.position;
+    }
+    return false;
+}
+
 // the hit point and returns the sum of unoccluded contributions (BRDF is applied by the caller).
 // Directional lights are treated as infinitely far (no distance falloff, shadow ray unbounded);
 // point lights get inverse-square falloff and a shadow ray clipped to the light's distance.
@@ -535,14 +558,13 @@ static Vec3 sampleDirectLighting(const HitRecord& record, const Hittable& world,
         const double ndotl = glm::dot(record.normal, toLight);
         if (ndotl <= 0.0) continue;
 
-        const Ray shadowRay{ record.position, toLight };
-        HitRecord shadowRec;
-        if (world.hit(shadowRay, 1e-4, maxDist - 1e-3, shadowRec)) continue; // occluded
+        Vec3 glassPass(1.0);
+        if (!shadowRayThroughGlass(world, record.position, toLight, maxDist - 1e-3, glassPass)) continue; // occluded
 
         const Vec3 lightColor(light.color[0], light.color[1], light.color[2]);
         float transmission=1;
         if(medium){bool capped=false;transmission=medium->transmission({Math::Vector4df(record.position,float(std::min(maxDist,1e30))),Math::Vector4df(toLight,0)},Volume::MediumMarch{},capped,cancel);if(capped&&incomplete)incomplete->store(true);}
-        sum += lightColor * (light.intensity * falloff * ndotl * transmission);
+        sum += lightColor * glassPass * (light.intensity * falloff * ndotl * transmission);
     }
     return sum;
 }
@@ -577,10 +599,10 @@ static Vec3 sampleMeshLighting(const HitRecord& record, const Hittable& world,
     const double cosLight = std::abs(glm::dot(light.normal, direction));
     if (cosSurface <= 0.0 || cosLight <= 0.0) return Vec3(0.0);
 
-    HitRecord shadow;
-    if (world.hit({record.position, direction}, 1e-4, distance - 1e-4, shadow)) return Vec3(0.0);
+    Vec3 glassPass(1.0);
+    if (!shadowRayThroughGlass(world, record.position, direction, distance - 1e-4, glassPass)) return Vec3(0.0);
     const auto uv = (1.0 - root) * light.uv0 + u * light.uv1 + v * light.uv2;
-    Vec3 radiance = light.material->emitted(uv.x, uv.y);
+    Vec3 radiance = light.material->emitted(uv.x, uv.y) * glassPass;
     if (glass) radiance *= glass->transmittance(distance);
     if (medium) {
         bool capped = false;
@@ -908,7 +930,8 @@ public:
             } else if (m_thinSurface) {
                 scattered = {record.position, -wo, rayIn.glass};
             } else {
-                scattered = {record.position, refracted, record.frontFace ? &m_glass : nullptr};
+                // A diffuse path that refracts on towards a sampled emitter is already counted by NEE (shadowRayThroughGlass), so it keeps the flag.
+                scattered = {record.position, refracted, record.frontFace ? &m_glass : nullptr, rayIn.diffuseBounce};
             }
             return true;
         }
