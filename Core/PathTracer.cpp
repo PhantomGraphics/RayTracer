@@ -5,6 +5,7 @@
 
 #include "../../CGLib/Math/Core/Vector3d.h"
 #include "../../CGLib/Space/Core/BVH.h"
+#include <array>
 
 namespace Phantom::RayTracer {
 
@@ -1418,6 +1419,7 @@ static bool renderTriangleSceneWithTextures(
     HittableList flat;
     std::vector<MeshEmitter> emitters;
     double totalArea = 0.0;
+    std::map<std::array<double, 17>, std::shared_ptr<Material>> materials;
     for (const auto& tri : triangles) {
         const Vec3 v0(tri.v0[0], tri.v0[1], tri.v0[2]);
         const Vec3 v1(tri.v1[0], tri.v1[1], tri.v1[2]);
@@ -1426,12 +1428,24 @@ static bool renderTriangleSceneWithTextures(
         const glm::dvec2 uv0(tri.uv0[0], tri.uv0[1]);
         const glm::dvec2 uv1(tri.uv1[0], tri.uv1[1]);
         const glm::dvec2 uv2(tri.uv2[0], tri.uv2[1]);
-        auto mat = std::make_shared<PbrMaterial>(
-            Vec3(tri.albedo[0], tri.albedo[1], tri.albedo[2]), tri.metallic, tri.roughness, emission,
-            tri.transmission, tri.ior, getTex(tri.baseColorTextureIndex),
-            getTex(tri.metallicRoughnessTextureIndex), getTex(tri.emissiveTextureIndex),
-            Vec3(tri.attenuation[0], tri.attenuation[1], tri.attenuation[2]),
-            tri.attenuationDistance, tri.thinSurface);
+        // Triangles of one opaque material share it: a mesh has far fewer materials than triangles. Glass keeps one each,
+        // as the medium of a boundary is told apart by its address.
+        std::shared_ptr<Material>* shared = nullptr;
+        if (tri.transmission <= 0.0)
+            shared = &materials[{tri.albedo[0], tri.albedo[1], tri.albedo[2], tri.metallic, tri.roughness,
+                tri.emission[0], tri.emission[1], tri.emission[2], tri.ior,
+                double(tri.baseColorTextureIndex), double(tri.metallicRoughnessTextureIndex), double(tri.emissiveTextureIndex),
+                tri.attenuation[0], tri.attenuation[1], tri.attenuation[2], tri.attenuationDistance, double(tri.thinSurface)}];
+        std::shared_ptr<Material> mat = shared ? *shared : nullptr;
+        if (!mat) {
+            mat = std::make_shared<PbrMaterial>(
+                Vec3(tri.albedo[0], tri.albedo[1], tri.albedo[2]), tri.metallic, tri.roughness, emission,
+                tri.transmission, tri.ior, getTex(tri.baseColorTextureIndex),
+                getTex(tri.metallicRoughnessTextureIndex), getTex(tri.emissiveTextureIndex),
+                Vec3(tri.attenuation[0], tri.attenuation[1], tri.attenuation[2]),
+                tri.attenuationDistance, tri.thinSurface);
+            if (shared) *shared = mat;
+        }
         const Vec3 cross = glm::cross(v1 - v0, v2 - v0);
         const double twiceArea = glm::length(cross);
         const bool sampledEmitter = twiceArea > 0.0 && glm::any(glm::greaterThan(emission, Vec3(0.0)));
