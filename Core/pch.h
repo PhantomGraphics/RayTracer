@@ -18,5 +18,3 @@
 #include <utility>
 #include <vector>
 
-// TODO 依存関係がおかしい
-#include "../RayTracerConsole/third_party/json.hpp"

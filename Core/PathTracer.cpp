@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "PathTracer.h"
+#include "../SceneIO/SceneLoader.h"
 #include "CGLib/Volume/Core/MediumScene.h"
 
 #include "../../CGLib/Math/Core/Vector3d.h"
@@ -1059,81 +1060,29 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// SceneLoader — .cscene JSON → SceneData
+// SceneDescription (SceneIO/SceneLoader) → renderable objects
 // ---------------------------------------------------------------------------
 // Forward declaration (defined later in this file)
 void addAxisAlignedBox(HittableList& scene, const Vec3& a, const Vec3& b,
     const std::shared_ptr<Material>& material);
 
-using Json = nlohmann::json;
-
-struct SceneData {
-    HittableList          world;
-    std::optional<Camera> camera;
-    RenderSettings        settings;
-    std::string           outputPath = "output.png";
-    Vec3                  background = Vec3(0.0);
-};
-
-static Vec3 toVec3(const Json& j)
+std::shared_ptr<Material> makeMaterial(const SceneIO::MaterialDescription& m)
 {
-    return Vec3(j[0].get<double>(), j[1].get<double>(), j[2].get<double>());
+    switch (m.type) {
+    case SceneIO::MaterialDescription::Type::Lambertian:
+        return std::make_shared<Lambertian>(m.color);
+    case SceneIO::MaterialDescription::Type::DiffuseLight:
+        return std::make_shared<DiffuseLight>(m.color);
+    default:
+        return std::make_shared<PbrMaterial>(m.color, m.metallic, m.roughness, m.emission, m.transmission, m.ior);
+    }
 }
 
-static std::optional<SceneData> loadScene(const std::string& path)
+HittableList buildSceneWorld(const SceneIO::SceneDescription& scene)
 {
-    std::ifstream f(path);
-    if (!f.is_open()) return std::nullopt;
-
-    const Json root = Json::parse(f, nullptr, /*allow_exceptions=*/false);
-    if (root.is_discarded()) return std::nullopt;
-
-    SceneData data;
-
-    // --- render settings ---
-    if (root.contains("render")) {
-        const auto& r = root["render"];
-        if (r.contains("width"))            data.settings.width           = r["width"];
-        if (r.contains("height"))           data.settings.height          = r["height"];
-        if (r.contains("samples_per_pixel"))data.settings.samplesPerPixel = r["samples_per_pixel"];
-        if (r.contains("max_depth"))        data.settings.maxDepth        = r["max_depth"];
-        if (r.contains("seed"))             data.settings.randomSeed      = r["seed"].get<std::uint32_t>();
-        if (r.contains("output"))           data.outputPath               = r["output"].get<std::string>();
-    }
-
-    // --- background ---
-    if (root.contains("background")) {
-        data.background = toVec3(root["background"]);
-    }
-
-    // --- materials ---
     std::map<std::string, std::shared_ptr<Material>> matMap;
-    if (root.contains("materials")) {
-        for (const auto& m : root["materials"]) {
-            const std::string name = m["name"];
-            const std::string type = m["type"];
-            std::shared_ptr<Material> mat;
-
-            if (type == "lambertian") {
-                mat = std::make_shared<Lambertian>(toVec3(m["albedo"]));
-            }
-            else if (type == "diffuse_light") {
-                mat = std::make_shared<DiffuseLight>(toVec3(m["emit"]));
-            }
-            else if (type == "pbr") {
-                const Vec3   albedo       = m.contains("albedo")       ? toVec3(m["albedo"])       : Vec3(0.8);
-                const double metallic     = m.contains("metallic")     ? m["metallic"].get<double>()     : 0.0;
-                const double roughness    = m.contains("roughness")    ? m["roughness"].get<double>()    : 0.5;
-                const Vec3   emission     = m.contains("emission")     ? toVec3(m["emission"])     : Vec3(0.0);
-                const double transmission = m.contains("transmission") ? m["transmission"].get<double>() : 0.0;
-                const double ior          = m.contains("ior")          ? m["ior"].get<double>()          : 1.5;
-                mat = std::make_shared<PbrMaterial>(albedo, metallic, roughness, emission, transmission, ior);
-            }
-            else {
-                continue; // unknown type — skip
-            }
-            matMap[name] = std::move(mat);
-        }
+    for (const auto& m : scene.materials) {
+        matMap[m.name] = makeMaterial(m);
     }
 
     auto getMat = [&](const std::string& name) -> std::shared_ptr<Material> {
@@ -1142,48 +1091,22 @@ static std::optional<SceneData> loadScene(const std::string& path)
         return std::make_shared<Lambertian>(Vec3(0.8, 0.0, 0.8)); // magenta = missing
     };
 
-    // --- objects ---
-    if (root.contains("objects")) {
-        for (const auto& obj : root["objects"]) {
-            const std::string type    = obj["type"];
-            const std::string matName = obj.contains("material") ? obj["material"].get<std::string>() : "";
-            auto mat = getMat(matName);
-
-            if (type == "quad") {
-                data.world.add(std::make_shared<Quad>(
-                    toVec3(obj["q"]), toVec3(obj["u"]), toVec3(obj["v"]), mat));
-            }
-            else if (type == "sphere") {
-                data.world.add(std::make_shared<Sphere>(
-                    toVec3(obj["center"]), obj["radius"].get<double>(), mat));
-            }
-            else if (type == "box") {
-                addAxisAlignedBox(data.world, toVec3(obj["min"]), toVec3(obj["max"]), mat);
-            }
+    HittableList world;
+    for (const auto& object : scene.objects) {
+        const auto mat = getMat(object.material);
+        switch (object.type) {
+        case SceneIO::ObjectDescription::Type::Quad:
+            world.add(std::make_shared<Quad>(object.a, object.b, object.c, mat));
+            break;
+        case SceneIO::ObjectDescription::Type::Sphere:
+            world.add(std::make_shared<Sphere>(object.a, object.radius, mat));
+            break;
+        case SceneIO::ObjectDescription::Type::Box:
+            addAxisAlignedBox(world, object.a, object.b, mat);
+            break;
         }
     }
-
-    // --- camera ---
-    {
-        Vec3   lookFrom(278, 278, -800);
-        Vec3   lookAt(278, 278, 0);
-        Vec3   up(0, 1, 0);
-        double fov = 40.0;
-
-        if (root.contains("camera")) {
-            const auto& c = root["camera"];
-            if (c.contains("look_from")) lookFrom = toVec3(c["look_from"]);
-            if (c.contains("look_at"))   lookAt   = toVec3(c["look_at"]);
-            if (c.contains("up"))        up       = toVec3(c["up"]);
-            if (c.contains("fov"))       fov      = c["fov"].get<double>();
-        }
-
-        const double aspect = static_cast<double>(data.settings.width) /
-                              static_cast<double>(data.settings.height);
-        data.camera.emplace(lookFrom, lookAt, up, fov, aspect);
-    }
-
-    return data;
+    return world;
 }
 
 void addAxisAlignedBox(HittableList& scene,
@@ -1362,7 +1285,7 @@ bool renderCornellBox(const RenderSettings& settings, Graphics::Imageuc& output)
 
 SceneRenderResult renderScene(const std::string& scenePath, Graphics::Imageuc& output)
 {
-    auto data = loadScene(scenePath);
+    const auto data = SceneIO::loadScene(scenePath);
     if (!data) {
         return { false, "", "Failed to load scene: " + scenePath };
     }
@@ -1379,9 +1302,16 @@ SceneRenderResult renderScene(const std::string& scenePath, Graphics::Imageuc& o
               << ", spp=" << s.samplesPerPixel
               << ", depth=" << s.maxDepth << std::endl;
 
-    const BvhHittableList world(data->world.objects());
+    const BvhHittableList world(buildSceneWorld(*data).objects());
+    const RtCameraSpec& cam = data->camera;
+    const Camera camera(
+        Vec3(cam.lookFrom[0], cam.lookFrom[1], cam.lookFrom[2]),
+        Vec3(cam.lookAt[0], cam.lookAt[1], cam.lookAt[2]),
+        Vec3(cam.up[0], cam.up[1], cam.up[2]),
+        cam.fovDeg,
+        static_cast<double>(s.width) / static_cast<double>(s.height));
 
-    renderRowsParallel(output, *data->camera, s.width, s.height,
+    renderRowsParallel(output, camera, s.width, s.height,
                         s.samplesPerPixel, s.randomSeed,
                         [&](const Ray& ray, Random& random) {
                             return trace(ray, world, s.maxDepth, random, data->background);

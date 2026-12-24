@@ -1,4 +1,4 @@
-# Cross-platform CMake build for the RayTracer core library (PathTracer / PhotonMapper),
+# Cross-platform CMake build for the RayTracer core library (PathTracer / PhotonMapper), the RayTracerConsole batch renderer,
 # its GoogleTest suite (RayTracerTest), and RayTracerView (Vulkan app).
 #
 # This is a standalone CMake build, separate from the MSBuild/.vcxproj-based
@@ -28,10 +28,7 @@
 # two sources (pch.cpp + PathTracer.cpp). RayTracerTest.vcxproj and
 # RayTracerView.vcxproj both ProjectReference "..\RayTracer\RayTracer.vcxproj"
 # (the one actually consumed), so that's the one this file mirrors as
-# RayTracerCore. (RayTracerConsole/RayTracer.vcxproj instead references
-# "..\RayTracerLib\RayTracerLib.vcxproj", a path that doesn't exist on disk --
-# a pre-existing dangling reference, left untouched; RayTracerConsole itself
-# is out of scope.)
+# RayTracerCore.
 #
 # RayTracerView.vcxproj's real <ProjectReference> list is: GltfRenderer,
 # VkAppBase, VulkanGraphics, UIWidgets, Math, Graphics, Space, RayTracer(Core)
@@ -78,6 +75,7 @@ add_library(RayTracerCore STATIC
     ${RAYTRACER_ROOT}/Core/PhotonMapper.cpp
     ${RAYTRACER_ROOT}/Core/PBVRResampler.cpp
 )
+target_sources(RayTracerCore PRIVATE ${RAYTRACER_ROOT}/SceneIO/SceneLoader.cpp)
 target_include_directories(RayTracerCore PRIVATE ${REPO_ROOT})
 target_link_libraries(RayTracerCore PUBLIC MathCore GraphicsCore SpaceCore VolumeCore)
 target_compile_options(RayTracerCore PRIVATE ${PHANTOM_WARN_FLAGS})
@@ -90,6 +88,42 @@ target_link_libraries(CornellSurfaceTransport PRIVATE RayTracerCore)
 target_compile_options(CornellSurfaceTransport PRIVATE ${PHANTOM_WARN_FLAGS})
 enable_testing()
 add_test(NAME CornellSurfaceTransport.Checks COMMAND CornellSurfaceTransport --check)
+
+# --- RayTracerConsole (batch renderer: Cornell box, .cscene and glTF) ---
+
+phantom_add_file_core()
+
+add_executable(RayTracerConsole
+    ${RAYTRACER_ROOT}/RayTracerConsole/main.cpp
+    ${RAYTRACER_ROOT}/RayTracerConsole/GltfToRt.cpp
+)
+target_include_directories(RayTracerConsole PRIVATE
+    ${REPO_ROOT}
+    ${CGLIB_ROOT}/File/Core
+    ${CGLIB_ROOT}/ThirdParty/glm
+    ${CGLIB_ROOT}/ThirdParty/stb
+)
+target_link_libraries(RayTracerConsole PRIVATE RayTracerCore FileCore GraphicsCore)
+target_compile_options(RayTracerConsole PRIVATE ${PHANTOM_WARN_FLAGS})
+
+# Sample renders. The console writes each scene's "output" file into the working directory.
+set(RAYTRACER_CONSOLE_TEST_DIR ${CMAKE_CURRENT_BINARY_DIR}/RayTracerConsoleTest)
+file(MAKE_DIRECTORY ${RAYTRACER_CONSOLE_TEST_DIR})
+add_test(NAME RayTracerConsole.CornellBox
+    COMMAND RayTracerConsole 64 64 2 4 cornell_box.png
+    WORKING_DIRECTORY ${RAYTRACER_CONSOLE_TEST_DIR})
+foreach(scene cornell_box cornell_box_pbr)
+    add_test(NAME RayTracerConsole.Scene.${scene}
+        COMMAND RayTracerConsole ${RAYTRACER_ROOT}/RayTracerConsole/${scene}.cscene
+        WORKING_DIRECTORY ${RAYTRACER_CONSOLE_TEST_DIR})
+endforeach()
+add_test(NAME RayTracerConsole.VerifyTexture
+    COMMAND RayTracerConsole --verify-texture texture_verify.png
+    WORKING_DIRECTORY ${RAYTRACER_CONSOLE_TEST_DIR})
+add_test(NAME RayTracerConsole.MissingScene
+    COMMAND RayTracerConsole nonexistent.cscene
+    WORKING_DIRECTORY ${RAYTRACER_CONSOLE_TEST_DIR})
+set_tests_properties(RayTracerConsole.MissingScene PROPERTIES WILL_FAIL TRUE)
 
 # --- RayTracerTest (GoogleTest) ---
 

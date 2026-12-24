@@ -2,7 +2,7 @@
 
 #include <filesystem>
 #include <vector>
-#include "PathTracer.h"
+#include "../Core/PathTracer.h"
 #include "GltfFile.h"
 
 struct GltfConvertResult {
