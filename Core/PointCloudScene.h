@@ -8,7 +8,7 @@
 
 namespace Phantom::RayTracer {
 
-// Point clouds in the path tracer (docs/todo/PLAN_phantomstudio_pointcloud.md Phase 4). A point is a sphere of its radius in the
+// Point clouds in the path tracer. A point is a sphere of its radius in the
 // cloud's local space; the cloud's model matrix maps that space to the world, so a non-uniform scale gives ellipsoids exactly. The
 // points are never expanded into triangles: the tracer intersects the spheres analytically through a BVH over the points, in the
 // cloud's local space, and the cloud as a whole is one object of the scene's own BVH (so shadows, reflections and occlusion between
