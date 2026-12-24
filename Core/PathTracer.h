@@ -94,6 +94,12 @@ struct RtTriangle {
     double uv1[2] = {0.0, 0.0};
     double uv2[2] = {0.0, 0.0};
 
+    // Vertex normals for smooth shading; all zero = the face normal.
+    double n0[3]       = {0.0, 0.0, 0.0};
+    double n1[3]       = {0.0, 0.0, 0.0};
+    double n2[3]       = {0.0, 0.0, 0.0};
+    double normalScale = 1.0; // multiplies X and Y of the normal map (tangent space, +Y towards the top of the image)
+
     // Indices into the RtTexture array passed to render(). -1 = no texture.
     int baseColorTextureIndex         = -1;
     int metallicRoughnessTextureIndex = -1;

@@ -390,15 +390,28 @@ private:
 // ---------------------------------------------------------------------------
 // Triangle — Möller–Trumbore ray–triangle intersection
 // ---------------------------------------------------------------------------
+class Texture;
+
+// What shading takes from a triangle beyond its face: vertex normals and a tangent-space normal map. A flat triangle has none.
+struct SurfaceDetail {
+    Vec3 n0, n1, n2;                 // unit vertex normals
+    Vec3 tangent, bitangent;         // directions of increasing u and v; used with a normal map only
+    std::shared_ptr<Texture> normalMap;
+    double normalScale = 1.0;
+
+    Vec3 shadingNormal(double w0, double w1, double w2, double u, double v) const;   // defined after Texture
+};
+
 class Triangle : public Hittable {
 public:
     Triangle(const Vec3& v0, const Vec3& v1, const Vec3& v2,
              std::shared_ptr<Material> mat,
              glm::dvec2 uv0 = {0.0, 0.0},
              glm::dvec2 uv1 = {0.0, 0.0},
-             glm::dvec2 uv2 = {0.0, 0.0}, bool sampledEmitter = false)
+             glm::dvec2 uv2 = {0.0, 0.0}, bool sampledEmitter = false,
+             std::shared_ptr<const SurfaceDetail> detail = nullptr)
         : m_v0(v0), m_v1(v1), m_v2(v2), m_mat(std::move(mat))
-        , m_uv0(uv0), m_uv1(uv1), m_uv2(uv2), m_sampledEmitter(sampledEmitter)
+        , m_uv0(uv0), m_uv1(uv1), m_uv2(uv2), m_sampledEmitter(sampledEmitter), m_detail(std::move(detail))
     {
         m_normal = glm::normalize(glm::cross(v1 - v0, v2 - v0));
     }
@@ -434,6 +447,12 @@ public:
         rec.hasColor = false;
         rec.sampledEmitter = m_sampledEmitter;
         rec.setFaceNormal(ray, m_normal);
+        if (m_detail) {
+            // The face decides which side was hit; the shading normal must stay on that side and face the ray.
+            Vec3 shading = m_detail->shadingNormal(w, u_bary, v_bary, rec.u, rec.v);
+            if (!rec.frontFace) shading = -shading;
+            if (glm::dot(shading, ray.direction) < 0.0) rec.normal = shading;
+        }
         return true;
     }
 
@@ -450,6 +469,7 @@ public:
 
 private:
     Vec3 m_v0, m_v1, m_v2, m_normal;
+    std::shared_ptr<const SurfaceDetail> m_detail;
     std::shared_ptr<Material> m_mat;
     glm::dvec2 m_uv0, m_uv1, m_uv2;
     bool m_sampledEmitter;
@@ -790,6 +810,19 @@ public:
 private:
     const RtTexture* m_data = nullptr; // non-owning; lifetime managed by caller
 };
+
+Vec3 SurfaceDetail::shadingNormal(double w0, double w1, double w2, double u, double v) const
+{
+    Vec3 n = glm::normalize(w0 * n0 + w1 * n1 + w2 * n2);
+    if (!normalMap) return n;
+    const Vec3 t = tangent - n * glm::dot(n, tangent);
+    if (glm::dot(t, t) < 1e-20) return n;
+    const Vec3 x = glm::normalize(t);
+    const Vec3 y = glm::dot(glm::cross(n, x), bitangent) < 0.0 ? -glm::cross(n, x) : glm::cross(n, x);
+    const Vec3 m = normalMap->sample(u, v) * 2.0 - Vec3(1.0);
+    const Vec3 mapped = x * (m.x * normalScale) + y * (m.y * normalScale) + n * m.z;
+    return glm::dot(mapped, mapped) > 1e-12 ? glm::normalize(mapped) : n;
+}
 
 // ---------------------------------------------------------------------------
 // PbrMaterial — Cook-Torrance metallic-roughness (simplified path tracer form)
@@ -1406,7 +1439,26 @@ static bool renderTriangleSceneWithTextures(
             totalArea += 0.5 * twiceArea;
             emitters.push_back({v0, v1 - v0, v2 - v0, cross / twiceArea, uv0, uv1, uv2, mat, totalArea});
         }
-        flat.add(std::make_shared<Triangle>(v0, v1, v2, std::move(mat), uv0, uv1, uv2, sampledEmitter));
+        std::shared_ptr<SurfaceDetail> detail;
+        const Vec3 n0(tri.n0[0], tri.n0[1], tri.n0[2]), n1(tri.n1[0], tri.n1[1], tri.n1[2]), n2(tri.n2[0], tri.n2[1], tri.n2[2]);
+        const bool smooth = glm::dot(n0, n0) > 0.0 && glm::dot(n1, n1) > 0.0 && glm::dot(n2, n2) > 0.0;
+        const auto normalMap = getTex(tri.normalTextureIndex);
+        if (twiceArea > 0.0 && (smooth || normalMap)) {
+            const Vec3 face = cross / twiceArea;
+            detail = std::make_shared<SurfaceDetail>();
+            detail->n0 = smooth ? glm::normalize(n0) : face;
+            detail->n1 = smooth ? glm::normalize(n1) : face;
+            detail->n2 = smooth ? glm::normalize(n2) : face;
+            const glm::dvec2 d1 = uv1 - uv0, d2 = uv2 - uv0;
+            const double det = d1.x * d2.y - d2.x * d1.y;
+            if (normalMap && std::abs(det) > 1e-20) {
+                detail->tangent   = ((v1 - v0) * d2.y - (v2 - v0) * d1.y) / det;
+                detail->bitangent = ((v2 - v0) * d1.x - (v1 - v0) * d2.x) / det;
+                detail->normalMap = normalMap;
+                detail->normalScale = tri.normalScale;
+            }
+        }
+        flat.add(std::make_shared<Triangle>(v0, v1, v2, std::move(mat), uv0, uv1, uv2, sampledEmitter, std::move(detail)));
     }
 
     // Point clouds are objects of the same scene: one hittable each, the points themselves behind the cloud's own BVH.
