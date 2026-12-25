@@ -71,12 +71,14 @@ phantom_add_volume_core()
 add_library(RayTracerCore STATIC
     ${RAYTRACER_ROOT}/Core/EnvironmentLoader.cpp
     ${RAYTRACER_ROOT}/Core/PathTracer.cpp
+    ${RAYTRACER_ROOT}/Core/Tracing/Integrator.cpp
+    ${RAYTRACER_ROOT}/Core/Tracing/Scenes.cpp
     ${RAYTRACER_ROOT}/Core/PointCloudScene.cpp
     ${RAYTRACER_ROOT}/Core/PhotonMapper.cpp
     ${RAYTRACER_ROOT}/Core/PBVRResampler.cpp
 )
 target_sources(RayTracerCore PRIVATE ${RAYTRACER_ROOT}/SceneIO/SceneLoader.cpp)
-target_include_directories(RayTracerCore PRIVATE ${REPO_ROOT})
+target_include_directories(RayTracerCore PUBLIC ${REPO_ROOT} ${CGLIB_ROOT}/ThirdParty/glm)
 target_link_libraries(RayTracerCore PUBLIC MathCore GraphicsCore SpaceCore VolumeCore)
 target_compile_options(RayTracerCore PRIVATE ${PHANTOM_WARN_FLAGS})
 
