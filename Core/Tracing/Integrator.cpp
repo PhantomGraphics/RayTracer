@@ -169,6 +169,15 @@ Vec3 traceGltf(const Ray& ray, const Hittable& world, int depth, Random& random,
     // the shell's medium past the surface (and later be reported as an open shell), so rays in glass use a minimum distance only above rounding error.
     const bool hit = world.hit(ray, ray.glass ? 1e-9 : 1e-4, kInfinity, record);
     const GlassMedium* boundary = hit ? record.material->glassMedium() : nullptr;
+    // The same skip outside glass: a surface poking through a shell scatters rays from just outside it, and the 1e-4 minimum jumps over the way back in,
+    // so the first boundary seen is the far one from behind. Look again in the skipped range before calling the shell open.
+    if (!ray.glass && boundary && !record.frontFace && !primary) {
+        HitRecord skipped;
+        if (world.hit(ray, 1e-9, record.t, skipped)) {
+            record = skipped;
+            boundary = record.material->glassMedium();
+        }
+    }
     const GlassMedium* glass = ray.glass;
     if ((glass && (!hit || (boundary && record.frontFace))) ||
         (!glass && boundary && !record.frontFace && !primary)) {

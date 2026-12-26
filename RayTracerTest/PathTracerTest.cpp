@@ -512,3 +512,27 @@ TEST(PathTracer, ThinGlassSlabOverFloorRendersWithoutDielectricDiagnostic)
     Graphics::Imageuc image;
     EXPECT_TRUE(PathTracer(fixture.settings).render(scene, fixture.camera, image));
 }
+
+// An opaque or glowing part that is only partly inside a glass shell (a lamp poking through a lens) must still render.
+TEST(PathTracer, PartStraddlingAGlassShellStillRenders)
+{
+    for (const double emission : {0.0, 4.0}) {
+        GlassFixture fixture;
+        fixture.settings.width = 96; fixture.settings.height = 96;
+        fixture.settings.samplesPerPixel = 64; fixture.settings.maxDepth = 12;
+        fixture.camera.lookFrom[0] = 1.5; fixture.camera.lookFrom[1] = 2.0; fixture.camera.lookFrom[2] = 4.0;
+        fixture.camera.fovDeg = 40.0;
+        std::vector<RtTriangle> scene;
+        const double centre[3] = {0.0, 0.0, 0.0}, half[3] = {1.0, 0.7, 0.5};
+        appendGlassBox(scene, centre, half);
+        const double partCentre[3] = {0.2, 0.0, 0.5}, partHalf[3] = {0.3, 0.3, 0.3};
+        const size_t first = scene.size();
+        appendGlassBox(scene, partCentre, partHalf);
+        for (size_t i = first; i < scene.size(); ++i) {
+            scene[i].transmission = 0.0; scene[i].albedo[0] = scene[i].albedo[1] = scene[i].albedo[2] = 0.8;
+            scene[i].emission[0] = scene[i].emission[1] = scene[i].emission[2] = emission;
+        }
+        Graphics::Imageuc image;
+        EXPECT_TRUE(PathTracer(fixture.settings).render(scene, fixture.camera, image)) << "emission " << emission;
+    }
+}
